@@ -11,7 +11,7 @@ To include the security manifest in your rock, add this part under `parts` in `r
     plugin: make
     source: https://github.com/canonical/rocks-security-manifest
     source-type: git
-    source-tag: v1
+    source-tag: ...
     override-prime: gen_manifest
 ```
 
@@ -22,12 +22,6 @@ read, or if another part stages its own `dpkg.query`.
 
 If you change other parts after a build, run `rockcraft clean deb-security-manifest` before
 packing again. Otherwise rockcraft reuses the old security manifest.
-
-## Versions
-
-- `v1` and `v1.0` move to the latest compatible release, so rocks pick up fixes on
-  their next clean build.
-- `v1.0.0` never moves.
 
 ## Rocks with several parts
 
