@@ -1,6 +1,11 @@
 #!/bin/bash
 
-set -x
+# a source that is present but cannot be read must fail the build,
+# not leave its packages out of the manifest
+set -euxo pipefail
+# no .deb files in stage_packages means no loop iterations
+shopt -s nullglob
+
 mkdir -p $CRAFT_PRIME/usr/share/rocks/
 
 manifest_path="$CRAFT_PRIME/usr/share/rocks/dpkg.query"
@@ -10,17 +15,22 @@ cat /etc/os-release >> $manifest_path
 
 echo "# dpkg-query" >> $manifest_path
 {
-    # include all packages in the system
-    dpkg-query --admindir=$CRAFT_PRIME/var/lib/dpkg/ \
-        -f '${binary:Package}=${Version},${source:Package}=${Source:Version}\n' \
-        -W
+    # include all packages in the system, if the rock has a dpkg database
+    if [ -s $CRAFT_PRIME/var/lib/dpkg/status ]; then
+        dpkg-query --admindir=$CRAFT_PRIME/var/lib/dpkg/ \
+            -f '${binary:Package}=${Version},${source:Package}=${Source:Version}\n' \
+            -W
+    fi
 
     # include all .deb files in stage_packages
     for deb in /root/parts/*/stage_packages/*.deb; do 
         # TODO: should we assume that all packages are installed correctly (ii)
         dpkg-deb -W --showformat 'ii,${Package},${Version},,\n' $deb 
     done
-    # include all results from chisel manifest
-    zstdcat $CRAFT_STAGE/var/lib/chisel/manifest.wall | jq -r 'select(.kind == "package") | "ii," + .name + "," + .version + ",,"'
+
+    # include all results from chisel manifest, if the rock has one
+    if [ -e $CRAFT_STAGE/var/lib/chisel/manifest.wall ]; then
+        zstdcat $CRAFT_STAGE/var/lib/chisel/manifest.wall | jq -r 'select(.kind == "package") | "ii," + .name + "," + .version + ",,"'
+    fi
 
 } | sort | uniq | tee -a $manifest_path
