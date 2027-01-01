@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: main
+    branches: [main, devel]
   pull_request:
 
 jobs:
@@ -17,6 +17,8 @@ jobs:
       run: |
         lxd init --auto  
         sudo snap install rockcraft --classic
+        sudo apt-get update
+        sudo apt-get install -y jq zstd
 
     - name: Run Tests
       run: |
