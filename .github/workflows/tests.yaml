@@ -18,8 +18,16 @@ jobs:
         lxd init --auto  
         sudo snap install rockcraft --classic
         sudo apt-get update
-        sudo apt-get install -y jq zstd
+        sudo apt-get install -y bats jq shellcheck zstd
 
-    - name: Run Tests
+    - name: Run Shellcheck
       run: |
-        ./tests/run_all.sh
+        shellcheck -x -P SCRIPTDIR gen_manifest tests/*.bats tests/*/run.sh
+
+    - name: Run Bats Tests
+      run: |
+        bats tests
+
+    - name: Run Rock Test
+      run: |
+        ./tests/base_manifest/run.sh
