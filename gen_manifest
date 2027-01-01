@@ -1,26 +1,163 @@
 #!/bin/bash
+# writes the security manifest of the rock to usr/share/rocks/dpkg.query, and merges
+# the chisel manifests of its parts into one
 
-set -x
-mkdir -p $CRAFT_PRIME/usr/share/rocks/
+QUERY=usr/share/rocks/dpkg.query
+WALL=var/lib/chisel/manifest.wall
 
-manifest_path="$CRAFT_PRIME/usr/share/rocks/dpkg.query"
+function _fail() {
+    printf 'error: %s\n' "$1" >&2
+    exit 1
+}
 
-echo "# os-release" > $manifest_path
-cat /etc/os-release >> $manifest_path
-
-echo "# dpkg-query" >> $manifest_path
-{
-    # include all packages in the system
-    dpkg-query --admindir=$CRAFT_PRIME/var/lib/dpkg/ \
+# shellcheck disable=SC2016
+function _list_dpkg() { # <admindir>
+    # dpkg-query on 20.04 fails if there is no database
+    [ -e "$1/status" ] || return 0
+    dpkg-query --admindir="$1" \
         -f '${binary:Package}=${Version},${source:Package}=${Source:Version}\n' \
         -W
+}
 
-    # include all .deb files in stage_packages
-    for deb in /root/parts/*/stage_packages/*.deb; do 
+# shellcheck disable=SC2016
+function _list_debs() { # [deb]...
+    local deb
+    for deb in "$@"; do
         # TODO: should we assume that all packages are installed correctly (ii)
-        dpkg-deb -W --showformat 'ii,${Package},${Version},,\n' $deb 
+        dpkg-deb -W --showformat 'ii,${Package},${Version},,\n' "$deb"
     done
-    # include all results from chisel manifest
-    zstdcat $CRAFT_STAGE/var/lib/chisel/manifest.wall | jq -r 'select(.kind == "package") | "ii," + .name + "," + .version + ",,"'
+}
 
-} | sort | uniq | tee -a $manifest_path
+function _list_wall() { # <wall>
+    zstd -dcq "$1" | jq -r 'select(.kind == "package") | "ii,\(.name),\(.version),,"'
+}
+
+# the first line has the number of lines, so this check catches truncated manifests
+# shellcheck disable=SC2016
+_READ_WALL_JQ='
+if .[0].count != length then error("expected \(.[0].count) lines, got \(length)") else .[] end
+| if .inode then .cut = $cut else . end
+'
+
+# shellcheck disable=SC2016
+_MERGE_WALLS_JQ='
+def same($what):
+    if (unique | length) == 1 then .[0]
+    else error("\($what) differs between the cuts: \(unique | map(tojson) | join(" "))") end;
+
+# go escapes these in json, and chisel looks entries up by their raw prefix
+def gojson:
+    tojson | gsub("&"; "\\u0026") | gsub("<"; "\\u003c") | gsub(">"; "\\u003e");
+
+# the first line, which has to be the same in all cuts apart from the number of lines
+def header:
+    map(select(.jsonwall) | del(.count)) | same("the manifest format");
+
+def package_entries:
+    map(select(.kind == "package")) | group_by(.name) | map(same("package \(.[0].name)"));
+
+# groups which share a path are the same set of hard links
+def join_groups:
+    reduce .[] as $group ([];
+        (map(select(any(.[]; IN($group[]))))) as $touching
+        | (. - $touching) + [$touching + [$group] | add | unique]);
+
+# chisel numbers hard links from 1 in every cut, so the joined groups get new numbers.
+# gives the number of each path which is a hard link
+def link_numbers:
+    map(select(.inode)) | group_by([.cut, .inode]) | map(map(.path))
+    | join_groups | sort | to_entries
+    | map({(.value[]): (.key + 1)}) | add // {};
+
+# joins the entries of one path, which can differ only in their slices and hard link number
+def merge_path($links):
+    (map(.slices) | add | unique) as $slices
+    # TODO: remove once chisel stops giving generated directories a random mode, see
+    # https://github.com/canonical/chisel/issues/353. until then, take the mode of the last cut
+    | (if .[0].path | endswith("/") then .[-1].mode as $mode | map(.mode = $mode) else . end)
+    | map(del(.cut, .slices, .inode)) | same("path \(.[0].path)")
+    | {kind, path, mode, $slices} + .
+    | if $links[.path] then .inode = $links[.path] else . end;
+
+def path_entries:
+    link_numbers as $links
+    | map(select(.kind == "path")) | group_by(.path) | map(merge_path($links));
+
+# slices and contents have no fields which could differ, so only duplicates are dropped
+def other_entries:
+    map(select(.kind and .kind != "package" and .kind != "path") | del(.cut)) | unique;
+
+header as $header
+| [package_entries, path_entries, other_entries] | add | map(gojson) | sort
+| ($header + {count: (length + 1)} | gojson), .[]
+'
+
+# merges the chisel manifests of several cuts into one, the same as a single cut of
+# all their slices would write. leaves scratch files next to the output
+function _merge_walls() { # <output> <wall>...
+    # keeps the jq code out of the build log
+    local -; set +x
+    local output="$1"; shift
+    local wall cut=0
+    : > "$output.cuts"
+    for wall in "$@"; do
+        zstd -dcq "$wall" > "$output.cut" || _fail "cannot decompress $wall"
+        jq -cs --argjson cut "$cut" "$_READ_WALL_JQ" "$output.cut" >> "$output.cuts" \
+            || _fail "not a complete manifest: $wall"
+        cut=$((cut + 1))
+    done
+    jq -rs "$_MERGE_WALLS_JQ" "$output.cuts" > "$output.merged" || _fail "cannot merge: $*"
+    zstd -qf "$output.merged" -o "$output" || _fail "cannot write $output"
+}
+
+function main() {
+    set -ex
+    shopt -s nullglob
+    # rockcraft puts staged files first in PATH, and a rock can have its own dpkg, jq or zstd
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+    [ ! -e "$CRAFT_STAGE/$QUERY" ] || _fail "another part already has a $QUERY"
+
+    # parts of rockcraft extensions have a slash in their name, e.g. flask-framework/runtime-libs
+    local parts="${CRAFT_PART_INSTALL%"/$CRAFT_PART_NAME/install"}"
+    local debs=("$parts"/{*,*/*}/stage_packages/*.deb)
+    # every part which cuts slices with base-files_chisel has a manifest of its own
+    local walls=("$parts"/{*,*/*}/install/"$WALL")
+    local tmp; tmp=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+
+    if [ "${#walls[@]}" -eq 0 ] && [ -e "$CRAFT_STAGE/$WALL" ]; then
+        walls=("$CRAFT_STAGE/$WALL")
+    fi
+    local wall="$tmp/manifest.wall"
+    if [ "${#walls[@]}" -gt 0 ]; then
+        _merge_walls "$wall" "${walls[@]}"
+        install -D -m 644 "$wall" "$CRAFT_PRIME/$WALL"
+        # replace the staged manifest too, since parts primed later copy it from stage
+        [ ! -e "$CRAFT_STAGE/$WALL" ] || install -m 644 "$wall" "$CRAFT_STAGE/$WALL"
+    fi
+
+    # any package source can be missing, but one which is there must be readable.
+    # read the dpkg database from stage, since its part might not be primed yet
+    {
+        _list_dpkg "$CRAFT_STAGE/var/lib/dpkg/"
+        _list_debs "${debs[@]}"
+        [ ! -e "$wall" ] || _list_wall "$wall"
+    } > "$tmp/packages"
+    [ -s "$tmp/packages" ] || printf 'warning: no packages found, the security manifest is empty\n' >&2
+
+    mkdir -p "$CRAFT_PRIME/${QUERY%/*}"
+    {
+        printf '# os-release\n'
+        cat /etc/os-release
+        printf '# dpkg-query\n'
+        sort -u "$tmp/packages"
+    } > "$CRAFT_PRIME/$QUERY"
+    cat "$CRAFT_PRIME/$QUERY"
+}
+
+# only run when executed, so the tests can source this file and call its functions
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
