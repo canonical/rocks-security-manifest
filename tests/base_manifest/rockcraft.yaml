@@ -21,6 +21,14 @@ parts:
       - hello_bins
       - base-files_chisel
 
+  openssl:
+    plugin: nil
+    stage-packages:
+      - openssl_bins
+      - base-files_chisel
+    stage:
+      - -var/lib/chisel/manifest.wall
+
   deb-security-manifest:
     plugin: make
     source: repo.tar
